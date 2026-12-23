@@ -1,0 +1,29 @@
+# Secrets, live data and backups — never commit
+.xui_install_info
+*.db
+*.db-shm
+*.db-wal
+*.pem
+*.key
+*.log
+.env
+*token*
+*secret*
+*_credentials*
+*.bak
+*.orig
+*.tar.gz
+*.zip
+
+# Exports
+*.yaml
+*.yml
+clash*.yaml
+sub*.txt
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+__pycache__/
