@@ -1,28 +1,34 @@
 #!/usr/bin/env bash
 # DNS guard and SAN certificate issuance.
 
+local_ipv6_addresses() {
+    local addr
+    ip -6 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | while read -r addr; do
+        [[ -n "$addr" ]] && echo "$addr"
+    done
+}
+
 validate_dns_pair() {
-    local primary="$1" secondary="$2" ipv4
+    local primary="$1" secondary="$2" ipv4 d payload v6_args=() addr
     ipv4="$(public_ipv4)"
     [[ -n "$ipv4" ]] || die "Cannot determine public IPv4"
 
-    local d resolved
+    while read -r addr; do
+        [[ -n "$addr" ]] && v6_args+=(--local-ipv6 "$addr")
+    done < <(local_ipv6_addresses)
+
     for d in "$primary" "$secondary"; do
-        resolved="$(getent ahostsv4 "$d" | awk 'NR==1{print $1}')"
-        [[ "$resolved" == "$ipv4" ]] || die "A record for ${d} is '${resolved:-none}', expected ${ipv4}"
-        # Reject genuine AAAA records (getent may synthesize ::ffff:IPv4 from A)
-        if python3 -c "
-import socket,sys
-try:
-    addr=socket.getaddrinfo(sys.argv[1],None,socket.AF_INET6)[0][4][0]
-    sys.exit(1 if not addr.startswith('::ffff:') else 0)
-except OSError:
-    sys.exit(0)
-" "$d"; then
-            die "Conflicting AAAA record for ${d}; remove it or point it to ${ipv4}"
+        log "Checking DNS for ${d}"
+        if payload="$(python3 "${INSTALL_ROOT}/lib/dns_check.py" \
+                --domain "$d" --expected-ipv4 "$ipv4" "${v6_args[@]}")"; then
+            :
+        else
+            local reason
+            reason="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["reason"])' "$payload" 2>/dev/null)"
+            die "${reason:-DNS validation failed for ${d}}"
         fi
     done
-    ok "Both domains resolve to ${ipv4} with no conflicting AAAA"
+    ok "Both domains resolve to ${ipv4} with no conflicting AAAA records"
 }
 
 issue_san_certificate() {

@@ -11,17 +11,36 @@ Licensed under **GPL-3.0**. No code or assets were copied from `mozaroc/3x-ui-pr
 - **Disk:** ≥ 10 GB free (diagnostics speed-test file defaults to 1 GiB).
 - **Network:** ports 22, 80, 443/TCP, 443/UDP open; outbound HTTPS to GitHub and Let's Encrypt.
 - **CPU:** real CPU model exposed (QEMU-emulated CPU is rejected).
-- **DNS:** two distinct domain names with A records pointing to the server IPv4 and **no conflicting AAAA records**.
+- **DNS:** two distinct domain names with A records pointing to the server IPv4 and **no conflicting genuine AAAA records**. IPv4-mapped addresses (`::ffff:x.x.x.x`) returned by the system resolver are ignored, not treated as AAAA. If the host has a real global IPv6 address, an AAAA pointing to it is permitted. If a genuine AAAA record points elsewhere, remove it — never point AAAA to an IPv4 address.
+
+DNS validation runs **before** any package or panel installation: a DNS failure leaves the host unchanged.
 
 The installer refuses to run if an existing 3X-UI installation is detected (`/etc/x-ui/x-ui.db`, `x-ui.service`, `/usr/local/x-ui`, `/usr/bin/x-ui`).
 
 ## Usage
+
+### Normal clean installation
 
 ```bash
 sudo bash install.sh \
   --primary-domain panel.example.com \
   --secondary-domain cover.example.com
 ```
+
+Replace the domains with your own two A records pointing to the server IPv4.
+
+### Continue an interrupted RC1 installation
+
+If RC1 stopped during DNS validation after installing packages and unpacking the 3X-UI core (no panel database, `x-ui` inactive), use the explicit recovery mode:
+
+```bash
+sudo bash install.sh \
+  --primary-domain panel.example.com \
+  --secondary-domain cover.example.com \
+  --resume-partial
+```
+
+`--resume-partial` is **not** `--force-reinstall y`. It verifies that `/etc/x-ui/x-ui.db` and the panel state directory do not exist, `x-ui` is not active, no certificates/generated configs/sites/credentials exist, and that only allowed core-extraction artifacts are present. If the panel database, an active panel, certificates or any unknown artifact are found, recovery aborts without deleting anything. Core reinstallation is idempotent and logged. Do not use `--force-reinstall y` as a recovery shortcut — it bypasses the guard and is intended only for deliberate destructive reinstalls.
 
 | Option | Default | Description |
 |---|---|---|
@@ -114,7 +133,7 @@ MediaBox is an original self-contained HTML/CSS/JS media catalogue (dark theme, 
 
 ## Testing and troubleshooting
 
-Validation covered clean Ubuntu 24.04 installation, 22 enabled inbounds, HTTPS SAN certificate for both domains, panel login/API, real proxy traffic through VLESS/VMess/Trojan/Classic SS/SS-2022/Hysteria2/MASQUE/HTTP/Mixed, two independent SS-2022 users, SIP022 percent-encoding, TCP/UDP firewall coverage, and a 9-test Shadowsocks regression suite.
+**Status: release candidate.** Offline validation covers DNS A/AAAA scenarios, preflight/partial-recovery state classification, 22-inbound SQL generation on a mock schema, shell/Python syntax, `--dry-run` config generation, provenance, secret scanning and `SHA256SUMS`. Full clean-OS integration and live network/protocol testing of this clean-room codebase are **still required** before stable `v1.0.0`; `tests/ss_behavior.sh` is a live Xray test suite intended to run on a separate disposable Ubuntu 24.04 host.
 
 | Symptom | Action |
 |---|---|

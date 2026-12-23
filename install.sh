@@ -28,6 +28,7 @@ SECONDARY_DOMAIN=""
 REALITY_TARGET_HOST="www.heise.de"
 TESTFILE_GB="1"
 FORCE_REINSTALL="n"
+RESUME_PARTIAL="n"
 DRY_RUN="n"
 PANEL_VERSION=""
 
@@ -39,6 +40,7 @@ while (($#)); do
         --testfile-gb)       TESTFILE_GB="$2"; shift 2 ;;
         --version)           PANEL_VERSION="$2"; shift 2 ;;
         --force-reinstall)   FORCE_REINSTALL="$2"; shift 2 ;;
+        --resume-partial)    RESUME_PARTIAL="y"; shift ;;
         --dry-run)           DRY_RUN="y"; shift ;;
         --help|-h)
             cat <<'USAGE'
@@ -50,8 +52,9 @@ Usage:
 Options:
   --reality-target HOST   REALITY target hostname (default: www.heise.de)
   --testfile-gb N         Diagnostics download file size in GiB (0 = skip, default: 1)
-  --version TAG           Pin 3X-UI release tag
-  --force-reinstall y|n   Override clean-install guard (destructive)
+  --version TAG           3X-UI release tag (validated: v3.13.0 only)
+  --resume-partial        Continue an interrupted RC1 install (no panel DB, x-ui inactive)
+  --force-reinstall y|n   Destructive override of the clean-install guard
   --dry-run               Generate and validate configs without touching the system
 USAGE
             exit 0 ;;
@@ -63,13 +66,31 @@ banner
 require_python
 [[ "$DRY_RUN" == "y" ]] || require_root
 
-if [[ "$DRY_RUN" == "n" ]]; then
-    preflight_guard "$FORCE_REINSTALL"
-fi
+# Stage 1: OS / CPU preflight (skipped in config-only dry run)
+[[ "$DRY_RUN" == "y" ]] || check_host_os
 
+# Stage 2: input domain validation (pure syntax check, no system changes)
 info "Validating domain inputs"
 [[ -n "$PRIMARY_DOMAIN" && -n "$SECONDARY_DOMAIN" ]] || die "Two domains are required"
 [[ "$PRIMARY_DOMAIN" != "$SECONDARY_DOMAIN" ]] || die "The two domains must differ"
+for d in "$PRIMARY_DOMAIN" "$SECONDARY_DOMAIN"; do
+    [[ "$d" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ ]] || die "Invalid domain name: $d"
+done
+
+# Stage 3: DNS A / AAAA validation BEFORE any package or panel installation
+if [[ "$DRY_RUN" == "n" ]]; then
+    validate_dns_pair "$PRIMARY_DOMAIN" "$SECONDARY_DOMAIN"
+fi
+
+# Stage 4: installation-state guard (before any changes)
+if [[ "$DRY_RUN" == "n" ]]; then
+    if [[ "$RESUME_PARTIAL" == "y" ]]; then
+        [[ "$FORCE_REINSTALL" != "y" ]] || die "Do not combine --resume-partial with --force-reinstall y"
+        preflight_guard resume
+    else
+        preflight_guard "$([[ "$FORCE_REINSTALL" == "y" ]] && echo force || echo normal)"
+    fi
+fi
 
 # Generate identifiers and secrets
 PANEL_USER="$(rand_token 12)"
@@ -128,10 +149,13 @@ if [[ "$DRY_RUN" == "y" ]]; then
     exit 0
 fi
 
-check_host_os
+# Stage 5: system packages (idempotent in resume mode)
 install_dependencies
+
+# Stage 6: 3X-UI core (idempotent replacement of partial extraction)
 install_xui_core "$PANEL_VERSION"
-validate_dns_pair "$PRIMARY_DOMAIN" "$SECONDARY_DOMAIN"
+
+# Stage 7: SAN certificate and remaining configuration
 issue_san_certificate "$PRIMARY_DOMAIN" "$SECONDARY_DOMAIN"
 apply_panel_settings
 python3 "${LIB_DIR}/nginx.py" --apply
@@ -144,4 +168,4 @@ apply_firewall_rules
 restart_panel
 save_access_summary
 
-ok "Installation complete. Credentials: /root/.xui_install_info"
+ok "Installation complete. Credentials: ${STATE_INFO}"

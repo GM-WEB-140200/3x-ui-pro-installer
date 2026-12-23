@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Offline validation: syntax, dry-run config generation, provenance and secret scan.
+# Offline validation: syntax, DNS/recovery/SQL tests, dry-run, provenance, secrets, checksums.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -11,9 +11,18 @@ echo "  shell syntax: OK ($(ls install.sh lib/*.sh tests/*.sh | wc -l) files)"
 for f in lib/*.py tests/*.py; do
     python3 -m py_compile "$f"
 done
-echo "  python syntax: OK"
+echo "  python compile: OK"
 
-echo "=== [2] Dry-run config generation ==="
+echo "=== [2] DNS A/AAAA scenarios ==="
+python3 tests/test_dns_check.py
+
+echo "=== [3] Preflight / partial-recovery scenarios ==="
+bash tests/test_preflight.sh
+
+echo "=== [4] SQL generation (mock schema) ==="
+python3 tests/test_sql.py
+
+echo "=== [5] Dry-run config generation ==="
 export PRIMARY_DOMAIN="panel.example.com"
 export SECONDARY_DOMAIN="cover.example.com"
 export REALITY_TARGET_HOST="www.heise.de"
@@ -33,19 +42,22 @@ export PORT_HTTP=20018 PORT_MIXED=20019 PORT_TUNNEL=20020 PORT_MASQUE=20021 PORT
 bash install.sh --dry-run \
     --primary-domain "$PRIMARY_DOMAIN" --secondary-domain "$SECONDARY_DOMAIN"
 
-echo "=== [3] Provenance ==="
+echo "=== [6] Provenance ==="
 if [[ -n "${LEGACY_INSTALLER:-}" && -f "${LEGACY_INSTALLER}" ]]; then
     python3 tests/provenance.py
 else
     echo "  skipped (set LEGACY_INSTALLER to the archived file to run)"
 fi
 
-echo "=== [4] Secret scan ==="
-# Scan published files (exclude this test script's own pattern definitions)
-if grep -rniE '64\.188\.67\.211|89\.125\.28\.113|mediaboxv1|cloudfileboxv1|NcxeiRvUWG|wVVfOwYubh|MBkqTArzkM|Ldab4Pduv8|tpjZEEi6em|@xgR' \
-    install.sh lib/*.sh lib/*.py tests/provenance.py tests/ss_behavior.sh \
+echo "=== [7] Secret scan ==="
+if grep -rniE '64\.188\.67\.211|89\.125\.28\.113|mediaboxv1|cloudfileboxv1|cloudfilebox\.duckdns|cloudfilemediabox\.duckdns|vm299056|NcxeiRvUWG|wVVfOwYubh|MBkqTArzkM|Ldab4Pduv8|tpjZEEi6em|@xgR' \
+    install.sh lib/*.sh lib/*.py tests/provenance.py tests/test_dns_check.py \
+    tests/test_preflight.sh tests/test_sql.py tests/ss_behavior.sh \
     README.md CHANGELOG.md SHA256SUMS .gitignore THIRD_PARTY_NOTICES.md LICENSE; then
     echo "  SECRET FOUND" >&2; exit 1
 fi
 echo "  no production IPs, domains, credentials or tokens found"
+
+echo "=== [8] SHA256SUMS ==="
+sha256sum -c SHA256SUMS
 echo "ALL OFFLINE TESTS PASSED"
