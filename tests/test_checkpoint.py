@@ -86,19 +86,19 @@ class TestCheckpoint(unittest.TestCase):
             checkpoint.read_state()
 
     def test_symlink_not_followed(self):
+        if os.name == "nt":
+            self.skipTest("Windows symlink behavior differs")
         # Create a symlink as the checkpoint path pointing elsewhere
         real = self.ckpt_path + ".real"
         self._write_ckpt({"schema_version": 1, "params": {}}, mode=0o600)
         if os.path.islink(self.ckpt_path) or os.path.exists(self.ckpt_path):
             os.remove(self.ckpt_path)
         os.symlink(real, self.ckpt_path)
-        # read_state uses os.stat which follows symlinks; check_perms checks owner.
-        # On non-root this may or may not fail; the key is it doesn't crash unexpectedly.
-        try:
-            data = checkpoint.read_state()
-            self.assertEqual(data["schema_version"], 1)
-        except SystemExit:
-            pass  # acceptable in non-root test environment
+        # read_state uses lstat to detect symlinks and must refuse to follow them
+        with self.assertRaises(SystemExit) as ctx:
+            checkpoint.read_state()
+        # SystemExit code should be 1 (die() calls sys.exit(1))
+        self.assertEqual(ctx.exception.code, 1)
 
     def test_required_params_missing(self):
         self._write_ckpt({

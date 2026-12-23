@@ -62,6 +62,8 @@ STATE_DIAG_DIR="${XUI_STATE_DIAG_DIR:-/var/www/netdiag}"
 STATE_DIAG_UNIT="${XUI_STATE_DIAG_UNIT:-/etc/systemd/system/xui-diag.service}"
 STATE_SUBPAGE="${XUI_STATE_SUBPAGE:-/var/www/subpage}"
 STATE_INFO="${XUI_STATE_INFO:-/root/.xui_install_info}"
+STATE_CHECKPOINT="${XUI_STATE_CHECKPOINT:-/root/.xui_install_state.json}"
+STATE_NGINX_MAIN="${XUI_STATE_NGINX_MAIN:-/etc/nginx/nginx.conf}"
 
 # Allowed top-level entries of a partial 3X-UI core extraction.
 ALLOWED_CORE_ENTRIES="x-ui x-ui.sh bin x-ui.service.debian x-ui.service.arch x-ui.service.rhel LICENSE README.md"
@@ -71,6 +73,104 @@ panel_is_active() {
     systemctl is-active --quiet x-ui 2>/dev/null && return 0
     pgrep -f '/usr/local/x-ui/x-ui' >/dev/null 2>&1 && return 0
     return 1
+}
+
+nginx_is_active() {
+    systemctl is-active --quiet nginx 2>/dev/null && return 0
+    pgrep -x nginx >/dev/null 2>&1 && return 0
+    return 1
+}
+
+check_core_version() {
+    local cli="${STATE_CLI}"
+    [[ -x "$cli" ]] || return 1
+    local ver
+    ver="$("$cli" -V 2>/dev/null || "$cli" version 2>/dev/null || true)"
+    echo "$ver" | grep -q 'v3\.13\.0'
+}
+
+check_xray_version() {
+    local core="${STATE_CORE}/bin/xray-linux-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+    [[ -x "$core" ]] || return 1
+    local ver
+    ver="$("$core" version 2>/dev/null | grep -oP 'Xray \K[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+    [[ "$ver" == "26.12.22" ]]
+}
+
+check_certificate_valid() {
+    local primary="$1" secondary="$2"
+    local cert_dir="${STATE_CERT_ROOT}/${primary}"
+    [[ -f "${cert_dir}/fullchain.pem" ]] || return 1
+    [[ -f "${cert_dir}/privkey.pem" ]] || return 1
+
+    local expiry_not_after
+    expiry_not_after="$(openssl x509 -in "${cert_dir}/fullchain.pem" -noout -enddate 2>/dev/null \
+        | sed 's/notAfter=//' || true)"
+    [[ -n "$expiry_not_after" ]] || return 1
+
+    local expiry_epoch
+    expiry_epoch="$(date -d "$expiry_not_after" +%s 2>/dev/null || true)"
+    local now_epoch
+    now_epoch="$(date +%s)"
+    [[ -n "$expiry_epoch" && "$expiry_epoch" -gt "$now_epoch" ]] || return 1
+
+    local san
+    san="$(openssl x509 -in "${cert_dir}/fullchain.pem" -noout -ext subjectAltName 2>/dev/null || true)"
+    echo "$san" | grep -q "$primary" || return 1
+    echo "$san" | grep -q "$secondary" || return 1
+    return 0
+}
+
+check_sqlite_empty() {
+    [[ -f "$STATE_DB" ]] || return 1
+    for table in inbounds clients hosts client_inbounds; do
+        local cnt
+        cnt="$(sqlite3 "$STATE_DB" "SELECT COUNT(*) FROM ${table};" 2>/dev/null || echo "-1")"
+        [[ "$cnt" == "0" ]] || return 1
+    done
+    return 0
+}
+
+check_known_nginx_files() {
+    local expected=(
+        "$STATE_NGINX_CONF"
+        "/etc/nginx/sites-available/00-global.conf"
+        "/etc/nginx/sites-available/10-redirect.conf"
+        "/etc/nginx/sites-available/20-web.conf"
+        "/etc/nginx/sites-available/30-secondary.conf"
+    )
+    local f
+    for f in "${expected[@]}"; do
+        [[ -f "$f" ]] || die "Expected Nginx config missing: ${f}"
+    done
+}
+
+verify_migrate_rc2_state() {
+    local primary="$1" secondary="$2"
+    local ckpt="${STATE_CHECKPOINT:-/root/.xui_install_state.json}"
+    local problems=()
+
+    [[ -f "$STATE_DB" ]] || problems+=("panel database missing: ${STATE_DB}")
+    [[ -f "$ckpt" ]] && \
+        problems+=("checkpoint already exists; migrate-rc2 is for servers without checkpoint")
+
+    nginx_is_active && problems+=("nginx is active; refusing migration")
+    panel_is_active && problems+=("x-ui is active; refusing migration")
+
+    check_core_version || problems+=("3X-UI version is not v3.13.0")
+    check_xray_version || problems+=("Xray version is not 26.12.22")
+    check_certificate_valid "$primary" "$secondary" || problems+=("certificate invalid or missing")
+    check_sqlite_empty || problems+=("sqlite not empty")
+    check_known_nginx_files || problems+=("missing nginx config files")
+
+    if (( ${#problems[@]} )); then
+        fail "Unsafe migrate-rc2 state:"
+        local p
+        for p in "${problems[@]}"; do echo "  - $p" >&2; done
+        return 1
+    fi
+    log "Verified migrate-rc2 preconditions: DB empty, cert valid, services inactive, configs present"
+    return 0
 }
 
 # Print a human-readable list of detected installation artifacts.
@@ -140,28 +240,35 @@ verify_partial_state() {
 preflight_guard() {
     local mode="$1" artifacts
     panel_is_active && die "x-ui process or service is active; refusing to continue"
+    nginx_is_active && die "nginx is active; refusing to continue"
     artifacts="$(detect_artifacts)"
     case "$mode" in
         normal)
             if [[ -n "$artifacts" ]]; then
-                die "Existing installation or partial artifacts detected:"$'\n'"${artifacts}"$'\n'"Use --resume-partial or --resume-config to continue an interrupted install."
+                die "Existing installation or partial artifacts detected:"$'\n'"${artifacts}"$'\n'"Use --resume-partial, --resume-config, or --migrate-rc2 to continue an interrupted install."
             fi
             return 0 ;;
         resume)
-            panel_is_active && die "x-ui is active; refusing recovery"
             [[ -e "$STATE_DB" ]] && die "Panel database exists (${STATE_DB}); refusing recovery"
             verify_partial_state || die "State does not match an interrupted RC1 installation; refusing recovery"
             log "Verified interrupted-install artifacts: ${artifacts:-none}"
             return 0 ;;
         resume-config)
-            # Recovery after a failure at Nginx configuration (RC2 state).
+            # Recovery after a failure at Nginx configuration (RC2 state with checkpoint).
             # Expects: core installed, panel settings applied, cert issued,
-            # DB exists with zero inbound/client rows, nginx configs present.
+            # DB exists with zero inbound/client rows, nginx configs present, checkpoint valid.
             [[ -e "$STATE_DB" ]] || die "Panel database missing (${STATE_DB}); nothing to resume"
             [[ -f /root/.xui_install_state.json ]] || die "Checkpoint missing; --resume-config requires a saved installation state"
             python3 "${INSTALL_ROOT}/lib/checkpoint.py" verify >/dev/null 2>&1 || \
                 die "Checkpoint verification failed; refusing resume-config"
-            log "Verified resume-config preconditions: DB exists, checkpoint valid"
+            check_core_version || die "3X-UI version is not v3.13.0"
+            check_xray_version || die "Xray version is not 26.12.22"
+            log "Verified resume-config preconditions: DB exists, checkpoint valid, versions OK"
+            return 0 ;;
+        migrate-rc2)
+            # Migration for RC2 servers without checkpoint.
+            verify_migrate_rc2_state "$PRIMARY_DOMAIN" "$SECONDARY_DOMAIN" || \
+                die "migrate-rc2 preflight failed"
             return 0 ;;
         force)
             return 0 ;;

@@ -30,6 +30,7 @@ TESTFILE_GB="1"
 FORCE_REINSTALL="n"
 RESUME_PARTIAL="n"
 RESUME_CONFIG="n"
+RESUME_MIGRATE_RC2="n"
 DRY_RUN="n"
 PANEL_VERSION=""
 
@@ -43,6 +44,7 @@ while (($#)); do
         --force-reinstall)   FORCE_REINSTALL="$2"; shift 2 ;;
         --resume-partial)    RESUME_PARTIAL="y"; shift ;;
         --resume-config)     RESUME_CONFIG="y"; shift ;;
+        --migrate-rc2)       RESUME_MIGRATE_RC2="y"; shift ;;
         --dry-run)           DRY_RUN="y"; shift ;;
         --help|-h)
             cat <<'USAGE'
@@ -57,7 +59,11 @@ Options:
   --version TAG           3X-UI release tag (validated: v3.13.0 only)
   --resume-partial        Continue an interrupted RC1 install (no panel DB, x-ui inactive)
   --resume-config         Continue after an RC2 failure at Nginx configuration
-                          (panel DB + cert + settings exist, no inbound rows yet)
+                          (panel DB + cert + settings exist, no inbound rows yet;
+                           requires checkpoint /root/.xui_install_state.json)
+  --migrate-rc2           Migrate an RC2-installed server without checkpoint
+                          (panel DB + cert + settings exist, no inbound rows yet;
+                           generates new checkpoint from existing state)
   --force-reinstall y|n   Destructive override of the clean-install guard
   --dry-run               Generate and validate configs without touching the system
 USAGE
@@ -88,8 +94,9 @@ fi
 
 # --- Stage 4: installation-state guard ---
 if [[ "$DRY_RUN" == "n" ]]; then
-    if [[ "$RESUME_PARTIAL" == "y" && "$RESUME_CONFIG" == "y" ]]; then
-        die "Do not combine --resume-partial with --resume-config"
+    resume_count=$((RESUME_PARTIAL == y ? 1 : 0) + (RESUME_CONFIG == y ? 1 : 0) + (RESUME_MIGRATE_RC2 == y ? 1 : 0))
+    if (( resume_count > 1 )); then
+        die "Do not combine --resume-partial, --resume-config, and --migrate-rc2"
     fi
     if [[ "$RESUME_PARTIAL" == "y" ]]; then
         [[ "$FORCE_REINSTALL" != "y" ]] || die "Do not combine --resume-partial with --force-reinstall y"
@@ -97,6 +104,9 @@ if [[ "$DRY_RUN" == "n" ]]; then
     elif [[ "$RESUME_CONFIG" == "y" ]]; then
         [[ "$FORCE_REINSTALL" != "y" ]] || die "Do not combine --resume-config with --force-reinstall y"
         preflight_guard resume-config
+    elif [[ "$RESUME_MIGRATE_RC2" == "y" ]]; then
+        [[ "$FORCE_REINSTALL" != "y" ]] || die "Do not combine --migrate-rc2 with --force-reinstall y"
+        preflight_guard migrate-rc2
     else
         preflight_guard "$([[ "$FORCE_REINSTALL" == "y" ]] && echo force || echo normal)"
     fi
@@ -120,6 +130,8 @@ if [[ "$RESUME_CONFIG" == "y" ]]; then
     export PORT_TROJAN_GRPC PORT_TROJAN_TLS PORT_CLASSIC_SS PORT_SS2022
     export PORT_WIREGUARD PORT_AMNEZIAWG PORT_TUIC PORT_MTPROTO PORT_HTTP
     export PORT_MIXED PORT_TUNNEL PORT_MASQUE PORT_MTR PORT_REALITY PORT_HYSTERIA
+elif [[ "$RESUME_MIGRATE_RC2" == "y" ]]; then
+    info "Migrating RC2 state: generating new checkpoint parameters"
 else
     # Generate identifiers and secrets for a fresh install
     PANEL_USER="$(rand_token 12)"
@@ -171,6 +183,11 @@ else
 
 fi
 
+# For migrate-rc2, save checkpoint after generating fresh parameters
+if [[ "$RESUME_MIGRATE_RC2" == "y" ]]; then
+    python3 "${LIB_DIR}/checkpoint.py" save --stage params --status running
+fi
+
 if [[ "$DRY_RUN" == "y" ]]; then
     info "DRY RUN: validating generated configs only"
     python3 "${LIB_DIR}/panel_db.py" --dry-run
@@ -181,8 +198,27 @@ if [[ "$DRY_RUN" == "y" ]]; then
 fi
 
 # Save checkpoint after parameters are finalized (not in dry-run mode)
-if [[ "$RESUME_CONFIG" != "y" ]]; then
+if [[ "$RESUME_CONFIG" != "y" && "$RESUME_MIGRATE_RC2" != "y" ]]; then
     python3 "${LIB_DIR}/checkpoint.py" save --stage params --status running
+fi
+
+# --- Pre-stage backup for migrate-rc2 ---
+if [[ "$RESUME_MIGRATE_RC2" == "y" ]]; then
+    info "Creating pre-migration backups (RC2 state)"
+    local_backup_dir="/root/xui-migrate-rc2-backup-$(date +%Y%m%d%H%M%S)"
+    mkdir -p "${local_backup_dir}"
+    chmod 700 "${local_backup_dir}"
+    [[ -f "$STATE_DB" ]] && cp -a "$STATE_DB" "${local_backup_dir}/x-ui.db.bak"
+    [[ -f /etc/nginx/nginx.conf ]] && cp -a /etc/nginx/nginx.conf "${local_backup_dir}/nginx.conf.bak"
+    [[ -f /etc/nginx/stream-enabled/sni_router.conf ]] && \
+        cp -a /etc/nginx/stream-enabled/sni_router.conf "${local_backup_dir}/sni_router.conf.bak"
+    for f in 00-global.conf 10-redirect.conf 20-web.conf 30-secondary.conf; do
+        [[ -f "/etc/nginx/sites-available/${f}" ]] && \
+            cp -a "/etc/nginx/sites-available/${f}" "${local_backup_dir}/"
+    done
+    [[ -f /root/.xui_install_info ]] && cp -a /root/.xui_install_info "${local_backup_dir}/"
+    echo "${local_backup_dir}" > /root/.xui_migrate_rc2_backup_dir
+    ok "Backups saved to ${local_backup_dir}"
 fi
 
 # --- Stage 6: system packages (idempotent in resume mode) ---
@@ -195,8 +231,8 @@ info "Stage 7/14: 3X-UI core"
 install_xui_core "$PANEL_VERSION"
 python3 "${LIB_DIR}/checkpoint.py" save --stage core --status ok
 
-# --- Stage 8: SAN certificate (skipped in resume-config; existing cert reused) ---
-if [[ "$RESUME_CONFIG" == "y" ]]; then
+# --- Stage 8: SAN certificate (skipped in resume modes; existing cert reused) ---
+if [[ "$RESUME_CONFIG" == "y" || "$RESUME_MIGRATE_RC2" == "y" ]]; then
     info "Stage 8/14: certificate (reuse existing)"
     # Verify existing certificate is valid for both domains
     if [[ ! -f "/etc/letsencrypt/live/${PRIMARY_DOMAIN}/fullchain.pem" || \

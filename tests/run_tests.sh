@@ -31,6 +31,9 @@ python3 tests/test_nginx_stream.py
 echo "=== [6] Checkpoint save/read/permissions ==="
 python3 tests/test_checkpoint.py
 
+echo "=== [6b] RC2 migration fixture ==="
+python3 tests/test_migrate_rc2.py
+
 echo "=== [7] Dry-run config generation ==="
 export PRIMARY_DOMAIN="panel.example.com"
 export SECONDARY_DOMAIN="cover.example.com"
@@ -62,7 +65,8 @@ echo "=== [9] Secret scan ==="
 if grep -rniE '64\.188\.67\.211|89\.125\.28\.113|mediaboxv1|cloudfileboxv1|cloudfilebox\.duckdns|cloudfilemediabox\.duckdns|vm299056|NcxeiRvUWG|wVVfOwYubh|MBkqTArzkM|Ldab4Pduv8|tpjZEEi6em|@xgR' \
     install.sh lib/*.sh lib/*.py tests/provenance.py tests/test_dns_check.py \
     tests/test_preflight.sh tests/test_sql.py tests/test_sql_idempotent.py \
-    tests/test_nginx_stream.py tests/test_checkpoint.py tests/ss_behavior.sh \
+    tests/test_nginx_stream.py tests/test_checkpoint.py tests/test_migrate_rc2.py \
+    tests/ss_behavior.sh \
     README.md CHANGELOG.md SHA256SUMS .gitignore THIRD_PARTY_NOTICES.md LICENSE; then
     echo "  SECRET FOUND" >&2; exit 1
 fi

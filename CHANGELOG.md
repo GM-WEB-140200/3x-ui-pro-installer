@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.0.0-rc.4 — 2026-12-23
+
+Critical fixes found during RC3 audit, enabling real recovery of an RC2-installed server after Nginx configuration failure.
+
+### Fixed
+- **Nginx stream module double-load removal:** `lib/nginx.py` `ensure_nginx_globals()` now detects and removes the installer's duplicate `load_module` directive from `/etc/nginx/nginx.conf` when the system's `modules-enabled/50-mod-stream.conf` already loads `ngx_stream_module.so`. System module files are never edited. If two installer duplicates exist in `nginx.conf`, the installer refuses to edit. Backup (`nginx.conf.bak.xui-rc4`) is created before any change. Fully idempotent.
+- **Nginx error handling:** All check functions (`check_core_version`, `check_xray_version`, `check_certificate_valid`, `check_sqlite_empty`) return status codes instead of calling `die`, allowing `verify_migrate_rc2_state` to collect and report all problems at once.
+
+### Added
+- **`--migrate-rc2` mode:** Migrates an RC2-installed server that has no checkpoint. Verifies DB exists with zero rows, certificate valid with correct SAN, core/Xray versions, `x-ui`/`nginx` inactive, no unknown artifacts. Creates backups of DB, Nginx configs, and important files before changes. Generates new checkpoint and re-applies all settings from a single consistent parameter set. Reuses the existing Let's Encrypt certificate.
+- **Checkpoint symlink rejection:** `lib/checkpoint.py` uses `os.lstat()` and `O_NOFOLLOW` to detect and reject symbolic links as checkpoint paths. Root ownership and 0600/0700 permissions verified.
+- **Transactional SQLite import:** `lib/panel_db.py` uses `BEGIN IMMEDIATE` with individual statement execution and `COMMIT`/`ROLLBACK`, replacing `executescript()` which implicitly committed. Partially filled databases are refused; full databases are skipped idempotently.
+- **Offline tests:** Nginx duplicate removal (10 tests), checkpoint symlink rejection (10 tests), SQL rollback on error (4 tests), RC2 migration fixture (8 tests, skipped without sqlite3).
+
+### Changed
+- `install.sh` adds `--migrate-rc2` argument with backup stage and checkpoint generation.
+- `preflight_guard` adds `migrate-rc2` mode with full validation (core version, Xray version, certificate SAN/expiry, SQLite empty state, known Nginx files).
+- `preflight_guard resume-config` strengthened with core/Xray version checks.
+- `SHA256SUMS` uses `.bak.xui-rc4` backup naming.
+
 ## v1.0.0-rc.3 — 2026-12-23
 
 Fixes found during the second real installation attempt (RC2) on a clean Ubuntu 24.04 host.

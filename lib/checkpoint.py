@@ -80,11 +80,28 @@ def read_state(require_safe: bool = True) -> dict:
     if not os.path.exists(file_path):
         die(f"checkpoint not found: {file_path}")
     if require_safe:
+        # Reject symlinks: use lstat to detect them without following
+        try:
+            lst = os.lstat(file_path)
+        except OSError as exc:
+            die(f"cannot stat checkpoint: {exc}")
+        import stat as _stat
+        if _stat.S_ISLNK(lst.st_mode):
+            die(f"checkpoint {file_path} is a symbolic link; refusing to follow")
         check_perms(file_path)
         check_dir_perms(file_path)
     try:
-        with open(file_path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
+        # Open with O_NOFOLLOW if available to avoid following symlinks at open time
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(file_path, flags)
+        try:
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            os.close(fd)
+            raise
     except (OSError, ValueError) as exc:
         die(f"cannot read checkpoint: {exc}")
     validate_schema(data)

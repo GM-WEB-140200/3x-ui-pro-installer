@@ -199,6 +199,74 @@ class TestSqlIdempotent(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 panel_db.apply_sql(specs, universal, awg)
 
+    def test_rollback_on_sql_error(self):
+        """SQL error mid-import must roll back all changes.
+        
+        Uses SQLite authorizer to deny the 5th SQL statement, simulating a
+        constraint failure. Verifies that no partial data remains after the
+        rollback. Uses a separate temp DB to avoid cross-test contamination.
+        """
+        rollback_db = os.path.join(self.tmp, "rollback.db")
+        con = sqlite3.connect(rollback_db)
+        con.executescript(SCHEMA)
+        con.commit()
+        con.close()
+        panel_db.DB_PATH = rollback_db
+        specs = make_specs()
+        universal = {"email": "media@panel.example.com", "subId": "sub1", "password": "pw1",
+                     "auth": "", "flow": "", "secret": "", "wg_private_key": "",
+                     "wg_public_key": "", "wg_allowed_ips": ""}
+        awg = {"email": "awg@panel.example.com", "subId": "sub2", "password": "pw2",
+               "auth": "", "flow": "", "secret": "", "wg_private_key": "",
+               "wg_public_key": "", "wg_allowed_ips": ""}
+        env = FakeEnv(PRIMARY_DOMAIN="panel.example.com",
+                      SUB_PATH="/sub/", JSON_SUB_PATH="/json",
+                      XHTTP_SOCK="/dev/shm/test.sock",
+                      DIAG_PATH="/net/", DIAG_TOKEN="tok",
+                      CLIENT_EMAIL=universal["email"], CLIENT_SUB_ID="sub1",
+                      **{f"PORT_{k}": str(20001 + i) for i, k in enumerate([
+                          "PANEL", "SUB", "VLESS_TLS", "VLESS_WS", "VLESS_GRPC",
+                          "VLESS_HU", "VLESS_KCP", "VMESS_TLS", "VMESS_REALITY",
+                          "TROJAN_GRPC", "TROJAN_TLS", "CLASSIC_SS", "SS2022",
+                          "WIREGUARD", "AMNEZIAWG", "TUIC", "MTPROTO",
+                          "HTTP", "MIXED", "TUNNEL", "MASQUE", "MTR"])})
+
+        call_count = {"n": 0}
+
+        def authorizer(action, arg1, arg2, dbname, source):
+            call_count["n"] += 1
+            # Deny the 5th SQL statement execution (simulated constraint failure)
+            if call_count["n"] == 5 and action == sqlite3.SQLITE_INSERT:
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        with env:
+            panel_db.DB_PATH = self.db_path
+            orig_connect = sqlite3.connect
+
+            def connecting(*args, **kwargs):
+                con = orig_connect(*args, **kwargs)
+                con.set_authorizer(authorizer)
+                return con
+
+            sqlite3.connect = connecting
+            try:
+                panel_db.apply_sql(specs, universal, awg)
+                self.fail("Expected sqlite3.OperationalError due to authorizer denial")
+            except sqlite3.OperationalError:
+                pass  # Expected
+            finally:
+                sqlite3.connect = orig_connect
+
+        # Verify full rollback: database should still be completely empty
+        con = sqlite3.connect(rollback_db)
+        c = self._counts(con)
+        con.close()
+        self.assertEqual(c["inbounds"], 0, "Rollback failed: inbounds table not empty")
+        self.assertEqual(c["clients"], 0, "Rollback failed: clients table not empty")
+        self.assertEqual(c["hosts"], 0, "Rollback failed: hosts table not empty")
+        self.assertEqual(c["client_inbounds"], 0, "Rollback failed: client_inbounds table not empty")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

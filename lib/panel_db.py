@@ -461,13 +461,32 @@ def _existing_client_emails(con):
         return set()
 
 
+def _split_sql_statements(script: str) -> list[str]:
+    """Split a SQL script into individual statements, ignoring comments."""
+    statements = []
+    buf = []
+    for line in script.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("--") or stripped == "":
+            continue
+        buf.append(line)
+        if stripped.rstrip().endswith(";"):
+            statements.append("\n".join(buf))
+            buf = []
+    if buf:
+        remaining = "\n".join(buf).strip()
+        if remaining:
+            statements.append(remaining)
+    return statements
+
+
 def apply_sql(specs, universal, awg_client):
     script = build_sql(specs, universal, awg_client)
     flow_stmts = []
 
     con = sqlite3.connect(DB_PATH)
     try:
-        con.execute("BEGIN")
+        con.execute("BEGIN IMMEDIATE")
         counts = _db_counts(con)
         inbounds_n = counts["inbounds"] or 0
         clients_n = counts["clients"] or 0
@@ -494,12 +513,11 @@ def apply_sql(specs, universal, awg_client):
 
         if full:
             # Idempotent: database already complete, skip import.
+            con.execute("ROLLBACK")
             print(f"panel_db: database already complete ({inbounds_n} inbounds, {clients_n} clients), skipping import")
             return
 
-        # Empty database: full idempotent import.
-        # Note: executescript() implicitly commits any pending transaction,
-        # so we do not wrap it in explicit BEGIN/COMMIT.
+        # Empty database: full transactional import.
         if has_flow_col := "flow_override" in [r[1] for r in con.execute("PRAGMA table_info(client_inbounds)")]:
             for remark in ("VLESS REALITY TCP", "VLESS TLS TCP"):
                 flow_stmts.append(
@@ -509,9 +527,17 @@ def apply_sql(specs, universal, awg_client):
                 )
         script = script.replace("--FLOW_OVERRIDE--", "\n".join(flow_stmts))
 
-        con.executescript(script)
+        statements = _split_sql_statements(script)
+        for stmt in statements:
+            con.execute(stmt)
+
+        con.execute("COMMIT")
         print(f"panel_db: imported {len(specs)} inbounds and 2 clients")
     except Exception:
+        try:
+            con.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
         raise
     finally:
         con.close()

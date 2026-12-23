@@ -127,7 +127,59 @@ stream { include /etc/nginx/stream-enabled/*.conf; }
     def test_backup_created(self):
         """Backup is created before modifying nginx.conf."""
         open(nginx.MODULE_SO, "w").close()
-        backup_path = self.main_conf + ".bak.xui-rc3"
+        backup_path = self.main_conf + ".bak.xui-rc4"
+        self.assertFalse(os.path.exists(backup_path))
+        nginx.ensure_nginx_globals()
+        self.assertTrue(os.path.exists(backup_path))
+
+    def test_duplicate_removed_from_main_conf(self):
+        """Reproduce server state: load_module in both nginx.conf and modules-enabled.
+        The installer's duplicate in nginx.conf should be removed, keeping the system's."""
+        # System load in modules-enabled (nginx-full default)
+        with open(os.path.join(self.modules_dir, "50-mod-stream.conf"), "w") as fh:
+            fh.write('load_module modules/ngx_stream_module.so;\n')
+        # Installer's duplicate in nginx.conf (RC2 added this)
+        with open(self.main_conf, "w", encoding="utf-8") as fh:
+            fh.write("""load_module /usr/lib/nginx/modules/ngx_stream_module.so;
+http {
+    include /etc/nginx/modules-enabled/*.conf;
+}
+worker_rlimit_nofile 16384;
+stream { include /etc/nginx/stream-enabled/*.conf; }
+""")
+        open(nginx.MODULE_SO, "w").close()
+        info = nginx.ensure_nginx_globals()
+        self.assertTrue(info["changed"])
+        self.assertEqual(info["loads"], 1)
+        with open(self.main_conf) as fh:
+            text = fh.read()
+        # Only one load_module should remain, and it should NOT be in nginx.conf
+        self.assertEqual(text.count("ngx_stream_module.so"), 0,
+                         "nginx.conf should not contain load_module after dedup")
+        # The modules-enabled file should be untouched
+        with open(os.path.join(self.modules_dir, "50-mod-stream.conf")) as fh:
+            mod_text = fh.read()
+        self.assertIn("ngx_stream_module.so", mod_text)
+
+    def test_duplicate_in_main_conf_only(self):
+        """Two load_module directives both in nginx.conf: refuse to edit."""
+        with open(self.main_conf, "w", encoding="utf-8") as fh:
+            fh.write("""load_module /usr/lib/nginx/modules/ngx_stream_module.so;
+load_module /usr/lib/nginx/modules/ngx_stream_module.so;
+http {
+    include /etc/nginx/modules-enabled/*.conf;
+}
+worker_rlimit_nofile 16384;
+stream { include /etc/nginx/stream-enabled/*.conf; }
+""")
+        open(nginx.MODULE_SO, "w").close()
+        with self.assertRaises(nginx.NginxSetupError):
+            nginx.ensure_nginx_globals()
+
+    def test_backup_rc4_naming(self):
+        """Backup file uses .bak.xui-rc4 suffix."""
+        open(nginx.MODULE_SO, "w").close()
+        backup_path = self.main_conf + ".bak.xui-rc4"
         self.assertFalse(os.path.exists(backup_path))
         nginx.ensure_nginx_globals()
         self.assertTrue(os.path.exists(backup_path))

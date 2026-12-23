@@ -67,6 +67,31 @@ It then reuses the existing certificate, re-applies panel settings from the chec
 
 `--resume-config` is **not** `--force-reinstall y`.
 
+### Migrate an RC2-installed server without checkpoint
+
+If RC2 was used to install the server but no checkpoint was saved (RC2 did not create one), use the migration mode:
+
+```bash
+sudo bash install.sh \
+  --primary-domain panel.example.com \
+  --secondary-domain cover.example.com \
+  --migrate-rc2
+```
+
+`--migrate-rc2` is for servers where RC2 completed core installation, certificate issuance, and panel settings, but failed at Nginx configuration and left no checkpoint. It verifies:
+- Ubuntu 24.04 and root;
+- A/AAAA DNS for both domains;
+- 3X-UI v3.13.0 and Xray 26.12.22;
+- existing SAN certificate covering both domains;
+- `x-ui` and `nginx` are not active;
+- SQLite schema exists with zero inbound/client/host rows;
+- existing Nginx configs match installer templates;
+- no checkpoint exists (migrate-rc2 is for servers without checkpoint).
+
+It then generates new installation parameters, creates a checkpoint, backs up existing files, re-applies panel settings, fixes the Nginx configuration (removing the duplicate stream module load), imports 22 inbounds and clients into SQLite, and completes MediaBox, diagnostics, firewall, and panel restart. The existing certificate is **reused**, not reissued.
+
+`--migrate-rc2` is **not** `--force-reinstall y`.
+
 | Option | Default | Description |
 |---|---|---|
 | `--primary-domain` | required | Panel, MediaBox and subscription domain |
@@ -76,6 +101,7 @@ It then reuses the existing certificate, re-applies panel settings from the chec
 | `--version TAG` | `v3.13.0` | 3X-UI release tag (only the validated version is accepted) |
 | `--force-reinstall y` | `n` | Override the clean-install guard (destructive) |
 | `--resume-config` | off | Continue after RC2 failure at Nginx configuration (requires checkpoint) |
+| `--migrate-rc2` | off | Migrate RC2-installed server without checkpoint (generates new checkpoint) |
 | `--dry-run` | off | Generate and validate all configs without touching the system |
 
 On completion the panel URL, username, password and subscription URLs are printed and saved to `/root/.xui_install_info` (mode `600`). Never publish that file.
@@ -109,6 +135,23 @@ The installer does **not** follow `latest`. It pins 3X-UI `v3.13.0` and checks t
 | `lib/dns_check.py` | DNS A/AAAA validation: genuine IPv6, IPv4-mapped ignored |
 
 ## Installation stages (with checkpoint)
+
+1. Root/OS preflight — Ubuntu 24.04, real CPU model, root
+2. Domain/DNS validation — A records match server IPv4, no conflicting AAAA
+3. State guard — clean install, `--resume-partial`, `--resume-config`, or `--migrate-rc2`
+4. Packages — idempotent apt dependency installation
+5. Core — 3X-UI v3.13.0 + Xray 26.12.22 (version-checked)
+6. Certificate — SAN Let's Encrypt (skipped in resume modes; existing reused)
+7. Panel settings — username, password, base path, certificate files
+8. Nginx — SNI stream router + HTTP vhosts (stream module deduped)
+9. SQLite — 22 inbounds, 2 clients, host entries (idempotent, transactional)
+10. MediaBox — original cover site
+11. Diagnostics — MTR + download test API
+12. Firewall/sysctl — UFW rules, BBR, sysctl tuning
+13. Panel restart — x-ui and nginx started
+14. Access summary — `/root/.xui_install_info` (mode 0600)
+
+A checkpoint (`/root/.xui_install_state.json`, mode `0600`) is saved after each completed stage. On failure, the installer exits with a diagnostic message and preserves the checkpoint for safe resumption.
 
 1. Root/OS preflight — Ubuntu 24.04, real CPU model, root
 2. Domain/DNS validation — A records match server IPv4, no conflicting AAAA

@@ -309,8 +309,28 @@ def stream_module_available() -> bool:
     return os.path.isfile(MODULE_SO)
 
 
+def _is_system_module_load(directive: str) -> bool:
+    """A system load uses a relative path like 'modules/ngx_stream_module.so'."""
+    return not directive.startswith("/")
+
+
+def _remove_load_module_line(text: str, directive: str) -> str:
+    """Remove a single load_module line from nginx.conf text."""
+    # Match the full line: optional whitespace, "load_module", path, ";"
+    pattern = re.compile(
+        r"^\s*load_module\s+" + re.escape(directive) + r";\s*\n?",
+        re.M,
+    )
+    return pattern.sub("", text, count=1)
+
+
 def ensure_nginx_globals() -> dict:
-    """Idempotently prepare nginx.conf without duplicating module/rlimit/stream."""
+    """Idempotently prepare nginx.conf without duplicating module/rlimit/stream.
+
+    Keeps the system's modules-enabled load_module (installed by nginx-full)
+    and removes only the installer's duplicate from nginx.conf if present.
+    Never edits files under modules-enabled/.
+    """
     try:
         with open(MAIN_CONF, "r", encoding="utf-8") as fh:
             original = fh.read()
@@ -321,17 +341,47 @@ def ensure_nginx_globals() -> dict:
     text = original
     actions = []
 
-    if not loads:
+    # Classify loads: system (in modules-enabled/) vs installer (in nginx.conf)
+    system_loads = [(p, d) for p, d in loads if "modules-enabled" in p]
+    installer_loads = [(p, d) for p, d in loads if p == MAIN_CONF]
+
+    total = len(loads)
+
+    if total == 0:
         if not stream_module_available():
             raise NginxSetupError(
                 f"Nginx stream module is not loaded and {MODULE_SO} is missing; "
                 "install nginx-full or the nginx stream module package"
             )
         text = f"load_module {MODULE_SO};\n" + text
-        actions.append("added single load_module directive")
+        actions.append("added single load_module directive to nginx.conf")
+    elif total == 1:
+        actions.append(f"stream module already loaded once in {loads[0][0]}")
     else:
-        actions.append(f"stream module already loaded {len(loads)} time(s) in "
-                       + ", ".join(sorted({p for p, _ in loads})))
+        # Multiple loads: try to deduplicate
+        if len(system_loads) == 1 and len(installer_loads) == 1:
+            # RC2 scenario: system load in modules-enabled + installer load in nginx.conf
+            _, installer_directive = installer_loads[0]
+            text = _remove_load_module_line(text, installer_directive)
+            actions.append(
+                f"removed duplicate installer load_module from {MAIN_CONF}; "
+                f"kept system load in {system_loads[0][0]}"
+            )
+        elif len(installer_loads) >= 2:
+            raise NginxSetupError(
+                f"multiple installer load_module directives in {MAIN_CONF}; "
+                "cannot determine which one to keep; refusing to edit"
+            )
+        elif len(system_loads) >= 2:
+            raise NginxSetupError(
+                f"multiple system load_module directives in modules-enabled/; "
+                "system configuration issue; refusing to edit system files"
+            )
+        else:
+            raise NginxSetupError(
+                f"stream module loaded {total} time(s) across included files; "
+                "cannot safely deduplicate; refusing to edit"
+            )
 
     if not re.search(r"^\s*worker_rlimit_nofile\b", text, re.M):
         text = text.rstrip("\n") + "\nworker_rlimit_nofile 16384;\n"
@@ -346,7 +396,7 @@ def ensure_nginx_globals() -> dict:
         actions.append("stream block already present")
 
     if text != original:
-        backup = MAIN_CONF + ".bak.xui-rc3"
+        backup = MAIN_CONF + ".bak.xui-rc4"
         if not os.path.exists(backup):
             shutil.copy2(MAIN_CONF, backup)
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(MAIN_CONF), prefix=".nginx-")
@@ -360,7 +410,12 @@ def ensure_nginx_globals() -> dict:
                 os.remove(tmp)
         actions.append(f"backup saved to {backup}")
 
-    return {"changed": text != original, "actions": actions, "loads": len(stream_module_loads(text))}
+    final_loads = stream_module_loads(text)
+    return {
+        "changed": text != original,
+        "actions": actions,
+        "loads": len(final_loads),
+    }
 
 
 def write_install_log(message: str) -> str:
