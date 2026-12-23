@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.0.0-rc.3 — 2026-12-23
+
+Fixes found during the second real installation attempt (RC2) on a clean Ubuntu 24.04 host.
+
+### Fixed
+- **Nginx stream module double-load:** `lib/nginx.py` `ensure_nginx_globals()` previously only checked `/etc/nginx/nginx.conf` for `load_module`, missing `/etc/nginx/modules-enabled/*.conf`. On Ubuntu 24.04 with `nginx-full`, `50-mod-stream.conf` already loads `ngx_stream_module.so`, causing `[emerg] module "ngx_stream_module" is already loaded`. The fix inspects all included config files, skips adding `load_module` if already present (via `modules-enabled` or `nginx.conf`), adds `worker_rlimit_nofile` and a single `stream {}` block only if missing, and creates a backup of `nginx.conf` before any change. Fully idempotent.
+- **Nginx `-t` error handling:** Python traceback replaced with short diagnostic error + full stderr saved to `/var/log/xui-installer.log`. Installation does not claim success on Nginx failure.
+
+### Added
+- **`--resume-config` mode:** Continues an installation that failed at Nginx configuration (RC2 state). Requires a valid checkpoint (`/root/.xui_install_state.json`, mode `0600`). Verifies DB exists with zero rows, certificate valid with correct SAN, `x-ui`/`nginx` inactive, no unknown artifacts. Reuses existing certificate, re-applies panel settings from checkpoint, applies fixed Nginx config, imports 22 inbounds idempotently.
+- **Checkpoint mechanism (`lib/checkpoint.py`):** Root-only state file (0600, directory 0700, atomic write via `os.replace`), schema versioning, per-stage save/load/verify, no secrets in logs.
+- **Idempotent SQLite import (`lib/panel_db.py`):** `INSERT OR IGNORE` for inbounds/clients/hosts, full/empty/partial database detection, refuses partially filled databases, transactional with rollback.
+- **Offline tests:** Nginx stream module deduplication (7 tests), checkpoint save/read/permissions (10 tests), SQL idempotency (3 tests).
+
+### Changed
+- `install.sh` restructured into 14 numbered stages with checkpoint saved after each stage.
+- `--resume-partial` and `--resume-config` are mutually exclusive; neither can combine with `--force-reinstall y`.
+
 ## v1.0.0-rc.2 — 2026-12-23
 
 Fixes found during the first real installation attempt on a clean Ubuntu 24.04 host.

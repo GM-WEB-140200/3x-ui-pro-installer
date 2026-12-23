@@ -29,6 +29,7 @@ REALITY_TARGET_HOST="www.heise.de"
 TESTFILE_GB="1"
 FORCE_REINSTALL="n"
 RESUME_PARTIAL="n"
+RESUME_CONFIG="n"
 DRY_RUN="n"
 PANEL_VERSION=""
 
@@ -41,6 +42,7 @@ while (($#)); do
         --version)           PANEL_VERSION="$2"; shift 2 ;;
         --force-reinstall)   FORCE_REINSTALL="$2"; shift 2 ;;
         --resume-partial)    RESUME_PARTIAL="y"; shift ;;
+        --resume-config)     RESUME_CONFIG="y"; shift ;;
         --dry-run)           DRY_RUN="y"; shift ;;
         --help|-h)
             cat <<'USAGE'
@@ -54,6 +56,8 @@ Options:
   --testfile-gb N         Diagnostics download file size in GiB (0 = skip, default: 1)
   --version TAG           3X-UI release tag (validated: v3.13.0 only)
   --resume-partial        Continue an interrupted RC1 install (no panel DB, x-ui inactive)
+  --resume-config         Continue after an RC2 failure at Nginx configuration
+                          (panel DB + cert + settings exist, no inbound rows yet)
   --force-reinstall y|n   Destructive override of the clean-install guard
   --dry-run               Generate and validate configs without touching the system
 USAGE
@@ -66,10 +70,10 @@ banner
 require_python
 [[ "$DRY_RUN" == "y" ]] || require_root
 
-# Stage 1: OS / CPU preflight (skipped in config-only dry run)
+# --- Stage 1: OS / CPU preflight (skipped in config-only dry run) ---
 [[ "$DRY_RUN" == "y" ]] || check_host_os
 
-# Stage 2: input domain validation (pure syntax check, no system changes)
+# --- Stage 2: input domain validation (pure syntax check) ---
 info "Validating domain inputs"
 [[ -n "$PRIMARY_DOMAIN" && -n "$SECONDARY_DOMAIN" ]] || die "Two domains are required"
 [[ "$PRIMARY_DOMAIN" != "$SECONDARY_DOMAIN" ]] || die "The two domains must differ"
@@ -77,68 +81,95 @@ for d in "$PRIMARY_DOMAIN" "$SECONDARY_DOMAIN"; do
     [[ "$d" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ ]] || die "Invalid domain name: $d"
 done
 
-# Stage 3: DNS A / AAAA validation BEFORE any package or panel installation
+# --- Stage 3: DNS A / AAAA validation (before any package/panel changes) ---
 if [[ "$DRY_RUN" == "n" ]]; then
     validate_dns_pair "$PRIMARY_DOMAIN" "$SECONDARY_DOMAIN"
 fi
 
-# Stage 4: installation-state guard (before any changes)
+# --- Stage 4: installation-state guard ---
 if [[ "$DRY_RUN" == "n" ]]; then
+    if [[ "$RESUME_PARTIAL" == "y" && "$RESUME_CONFIG" == "y" ]]; then
+        die "Do not combine --resume-partial with --resume-config"
+    fi
     if [[ "$RESUME_PARTIAL" == "y" ]]; then
         [[ "$FORCE_REINSTALL" != "y" ]] || die "Do not combine --resume-partial with --force-reinstall y"
         preflight_guard resume
+    elif [[ "$RESUME_CONFIG" == "y" ]]; then
+        [[ "$FORCE_REINSTALL" != "y" ]] || die "Do not combine --resume-config with --force-reinstall y"
+        preflight_guard resume-config
     else
         preflight_guard "$([[ "$FORCE_REINSTALL" == "y" ]] && echo force || echo normal)"
     fi
 fi
 
-# Generate identifiers and secrets
-PANEL_USER="$(rand_token 12)"
-PANEL_PASS="$(rand_token 14)"
-PANEL_BASE_PATH="/$(rand_token 12)/"
-SUB_PATH="/$(rand_token 12)/"
-JSON_SUB_PATH="/$(rand_token 12)"
-DIAG_PATH="/net-$(rand_token 14)/"
-DIAG_TOKEN="$(rand_token 20)"
-XHTTP_SOCK="/dev/shm/xui_stream_$(rand_token 8).sock"
-CLIENT_EMAIL="media@${PRIMARY_DOMAIN}"
-CLIENT_SUB_ID="$(rand_token 16)"
+# --- Stage 5: load or generate identifiers and secrets ---
+if [[ "$RESUME_CONFIG" == "y" ]]; then
+    info "Loading installation parameters from checkpoint"
+    CKPT_LOAD="$(python3 "${LIB_DIR}/checkpoint.py" load 2>/dev/null || true)"
+    if [[ -z "$CKPT_LOAD" ]]; then
+        die "--resume-config requires an existing checkpoint at /root/.xui_install_state.json"
+    fi
+    # shellcheck source=/dev/stdin
+    source <(printf '%s\n' "$CKPT_LOAD")
+    # Re-export everything Python generators expect
+    export INSTALL_ROOT PRIMARY_DOMAIN SECONDARY_DOMAIN REALITY_TARGET_HOST
+    export PANEL_USER PANEL_PASS PANEL_BASE_PATH SUB_PATH JSON_SUB_PATH
+    export DIAG_PATH DIAG_TOKEN XHTTP_SOCK CLIENT_EMAIL CLIENT_SUB_ID TESTFILE_GB
+    export PORT_PANEL PORT_SUB PORT_VLESS_TLS PORT_VLESS_WS PORT_VLESS_GRPC
+    export PORT_VLESS_HU PORT_VLESS_KCP PORT_VMESS_TLS PORT_VMESS_REALITY
+    export PORT_TROJAN_GRPC PORT_TROJAN_TLS PORT_CLASSIC_SS PORT_SS2022
+    export PORT_WIREGUARD PORT_AMNEZIAWG PORT_TUIC PORT_MTPROTO PORT_HTTP
+    export PORT_MIXED PORT_TUNNEL PORT_MASQUE PORT_MTR PORT_REALITY PORT_HYSTERIA
+else
+    # Generate identifiers and secrets for a fresh install
+    PANEL_USER="$(rand_token 12)"
+    PANEL_PASS="$(rand_token 14)"
+    PANEL_BASE_PATH="/$(rand_token 12)/"
+    SUB_PATH="/$(rand_token 12)/"
+    JSON_SUB_PATH="/$(rand_token 12)"
+    DIAG_PATH="/net-$(rand_token 14)/"
+    DIAG_TOKEN="$(rand_token 20)"
+    XHTTP_SOCK="/dev/shm/xui_stream_$(rand_token 8).sock"
+    CLIENT_EMAIL="media@${PRIMARY_DOMAIN}"
+    CLIENT_SUB_ID="$(rand_token 16)"
 
-# Allocate every port through a single TCP/UDP-aware allocator
-info "Allocating unique TCP/UDP ports"
-allocate_port PORT_PANEL
-allocate_port PORT_SUB
-allocate_port PORT_VLESS_TLS
-allocate_port PORT_VLESS_WS
-allocate_port PORT_VLESS_GRPC
-allocate_port PORT_VLESS_HU
-allocate_port PORT_VLESS_KCP udp
-allocate_port PORT_VMESS_TLS
-allocate_port PORT_VMESS_REALITY
-allocate_port PORT_TROJAN_GRPC
-allocate_port PORT_TROJAN_TLS
-allocate_port PORT_CLASSIC_SS
-allocate_port PORT_SS2022
-allocate_port PORT_WIREGUARD udp
-allocate_port PORT_AMNEZIAWG udp
-allocate_port PORT_TUIC udp
-allocate_port PORT_MTPROTO
-allocate_port PORT_HTTP
-allocate_port PORT_MIXED
-allocate_port PORT_TUNNEL
-allocate_port PORT_MASQUE udp
-allocate_port PORT_MTR
-PORT_REALITY=8443
-PORT_HYSTERIA=443
+    # Allocate every port through a single TCP/UDP-aware allocator
+    info "Allocating unique TCP/UDP ports"
+    allocate_port PORT_PANEL
+    allocate_port PORT_SUB
+    allocate_port PORT_VLESS_TLS
+    allocate_port PORT_VLESS_WS
+    allocate_port PORT_VLESS_GRPC
+    allocate_port PORT_VLESS_HU
+    allocate_port PORT_VLESS_KCP udp
+    allocate_port PORT_VMESS_TLS
+    allocate_port PORT_VMESS_REALITY
+    allocate_port PORT_TROJAN_GRPC
+    allocate_port PORT_TROJAN_TLS
+    allocate_port PORT_CLASSIC_SS
+    allocate_port PORT_SS2022
+    allocate_port PORT_WIREGUARD udp
+    allocate_port PORT_AMNEZIAWG udp
+    allocate_port PORT_TUIC udp
+    allocate_port PORT_MTPROTO
+    allocate_port PORT_HTTP
+    allocate_port PORT_MIXED
+    allocate_port PORT_TUNNEL
+    allocate_port PORT_MASQUE udp
+    allocate_port PORT_MTR
+    PORT_REALITY=8443
+    PORT_HYSTERIA=443
 
-export INSTALL_ROOT PRIMARY_DOMAIN SECONDARY_DOMAIN REALITY_TARGET_HOST
-export PANEL_USER PANEL_PASS PANEL_BASE_PATH SUB_PATH JSON_SUB_PATH
-export DIAG_PATH DIAG_TOKEN XHTTP_SOCK CLIENT_EMAIL CLIENT_SUB_ID TESTFILE_GB
-export PORT_PANEL PORT_SUB PORT_VLESS_TLS PORT_VLESS_WS PORT_VLESS_GRPC
-export PORT_VLESS_HU PORT_VLESS_KCP PORT_VMESS_TLS PORT_VMESS_REALITY
-export PORT_TROJAN_GRPC PORT_TROJAN_TLS PORT_CLASSIC_SS PORT_SS2022
-export PORT_WIREGUARD PORT_AMNEZIAWG PORT_TUIC PORT_MTPROTO PORT_HTTP
-export PORT_MIXED PORT_TUNNEL PORT_MASQUE PORT_MTR PORT_REALITY PORT_HYSTERIA
+    export INSTALL_ROOT PRIMARY_DOMAIN SECONDARY_DOMAIN REALITY_TARGET_HOST
+    export PANEL_USER PANEL_PASS PANEL_BASE_PATH SUB_PATH JSON_SUB_PATH
+    export DIAG_PATH DIAG_TOKEN XHTTP_SOCK CLIENT_EMAIL CLIENT_SUB_ID TESTFILE_GB
+    export PORT_PANEL PORT_SUB PORT_VLESS_TLS PORT_VLESS_WS PORT_VLESS_GRPC
+    export PORT_VLESS_HU PORT_VLESS_KCP PORT_VMESS_TLS PORT_VMESS_REALITY
+    export PORT_TROJAN_GRPC PORT_TROJAN_TLS PORT_CLASSIC_SS PORT_SS2022
+    export PORT_WIREGUARD PORT_AMNEZIAWG PORT_TUIC PORT_MTPROTO PORT_HTTP
+    export PORT_MIXED PORT_TUNNEL PORT_MASQUE PORT_MTR PORT_REALITY PORT_HYSTERIA
+
+fi
 
 if [[ "$DRY_RUN" == "y" ]]; then
     info "DRY RUN: validating generated configs only"
@@ -149,23 +180,73 @@ if [[ "$DRY_RUN" == "y" ]]; then
     exit 0
 fi
 
-# Stage 5: system packages (idempotent in resume mode)
+# Save checkpoint after parameters are finalized (not in dry-run mode)
+if [[ "$RESUME_CONFIG" != "y" ]]; then
+    python3 "${LIB_DIR}/checkpoint.py" save --stage params --status running
+fi
+
+# --- Stage 6: system packages (idempotent in resume mode) ---
+info "Stage 6/14: system packages"
 install_dependencies
+python3 "${LIB_DIR}/checkpoint.py" save --stage packages --status ok
 
-# Stage 6: 3X-UI core (idempotent replacement of partial extraction)
+# --- Stage 7: 3X-UI core ---
+info "Stage 7/14: 3X-UI core"
 install_xui_core "$PANEL_VERSION"
+python3 "${LIB_DIR}/checkpoint.py" save --stage core --status ok
 
-# Stage 7: SAN certificate and remaining configuration
-issue_san_certificate "$PRIMARY_DOMAIN" "$SECONDARY_DOMAIN"
+# --- Stage 8: SAN certificate (skipped in resume-config; existing cert reused) ---
+if [[ "$RESUME_CONFIG" == "y" ]]; then
+    info "Stage 8/14: certificate (reuse existing)"
+    # Verify existing certificate is valid for both domains
+    if [[ ! -f "/etc/letsencrypt/live/${PRIMARY_DOMAIN}/fullchain.pem" || \
+          ! -f "/etc/letsencrypt/live/${PRIMARY_DOMAIN}/privkey.pem" ]]; then
+        die "Existing certificate not found for ${PRIMARY_DOMAIN}; cannot resume without it"
+    fi
+else
+    info "Stage 8/14: SAN certificate"
+    issue_san_certificate "$PRIMARY_DOMAIN" "$SECONDARY_DOMAIN"
+fi
+python3 "${LIB_DIR}/checkpoint.py" save --stage certificate --status ok
+
+# --- Stage 9: panel settings ---
+info "Stage 9/14: panel settings"
 apply_panel_settings
-python3 "${LIB_DIR}/nginx.py" --apply
-python3 "${LIB_DIR}/panel_db.py" --apply
+python3 "${LIB_DIR}/checkpoint.py" save --stage panel-settings --status ok
+
+# --- Stage 10: Nginx ---
+info "Stage 10/14: Nginx SNI router and HTTP vhosts"
+python3 "${LIB_DIR}/nginx.py" --apply || {
+    python3 "${LIB_DIR}/checkpoint.py" error --stage nginx "nginx configuration failed"
+    die "Nginx configuration failed; use --resume-config to continue after fixing nginx.conf"
+}
+python3 "${LIB_DIR}/checkpoint.py" save --stage nginx --status ok
+
+# --- Stage 11: SQLite inbounds / clients / hosts ---
+info "Stage 11/14: panel database (22 inbounds, 2 clients, host entries)"
+python3 "${LIB_DIR}/panel_db.py" --apply || {
+    python3 "${LIB_DIR}/checkpoint.py" error --stage panel-db "panel database import failed"
+    die "Panel database import failed; check /var/log/xui-installer.log"
+}
+python3 "${LIB_DIR}/checkpoint.py" save --stage panel-db --status ok
+
+# --- Stage 12: MediaBox ---
+info "Stage 12/14: MediaBox cover site"
 python3 "${LIB_DIR}/assets.py" --apply
+python3 "${LIB_DIR}/checkpoint.py" save --stage mediabox --status ok
+
+# --- Stage 13: diagnostics + firewall + sysctl ---
+info "Stage 13/14: diagnostics, firewall, sysctl"
 install_diagnostics_service
 apply_sysctl_tuning
 install_maintenance_cron
 apply_firewall_rules
+python3 "${LIB_DIR}/checkpoint.py" save --stage system --status ok
+
+# --- Stage 14: panel restart + access summary ---
+info "Stage 14/14: panel restart and access summary"
 restart_panel
 save_access_summary
+python3 "${LIB_DIR}/checkpoint.py" save --stage complete --status ok
 
 ok "Installation complete. Credentials: ${STATE_INFO}"

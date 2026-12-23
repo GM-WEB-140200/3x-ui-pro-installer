@@ -1,16 +1,28 @@
 #!/usr/bin/env python3
 """Generate Nginx SNI stream router and HTTP vhosts for 3X-UI PRO."""
 import argparse
+import glob
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
-STREAM_DIR = "/etc/nginx/stream-enabled"
-SITES_DIR = "/etc/nginx/sites-available"
-ENABLED_DIR = "/etc/nginx/sites-enabled"
-SNIPPET_DIR = "/etc/nginx/snippets"
-MAIN_CONF = "/etc/nginx/nginx.conf"
+# Paths are overridable for offline fixture tests.
+MAIN_CONF = os.environ.get("NGINX_MAIN_CONF", "/etc/nginx/nginx.conf")
+MODULES_DIR = os.environ.get("NGINX_MODULES_DIR", "/etc/nginx/modules-enabled")
+MODULE_SO = os.environ.get("NGINX_MODULE_SO", "/usr/lib/nginx/modules/ngx_stream_module.so")
+STREAM_DIR = os.environ.get("NGINX_STREAM_DIR", "/etc/nginx/stream-enabled")
+SITES_DIR = os.environ.get("NGINX_SITES_DIR", "/etc/nginx/sites-available")
+ENABLED_DIR = os.environ.get("NGINX_ENABLED_DIR", "/etc/nginx/sites-enabled")
+SNIPPET_DIR = os.environ.get("NGINX_SNIPPET_DIR", "/etc/nginx/snippets")
+INSTALL_LOG = os.environ.get("NGINX_INSTALL_LOG", "/var/log/xui-installer.log")
+MODULE_NAME = "ngx_stream_module.so"
+
+
+class NginxSetupError(Exception):
+    """Expected, user-facing Nginx configuration error."""
 
 
 def env(name: str, default: str = "") -> str:
@@ -264,21 +276,106 @@ def http_redirect(primary: str, secondary: str) -> str:
 """
 
 
-def ensure_nginx_globals() -> None:
-    with open(MAIN_CONF, "r", encoding="utf-8") as fh:
-        text = fh.read()
-    additions = [
-        "load_module /usr/lib/nginx/modules/ngx_stream_module.so;",
-        "worker_rlimit_nofile 16384;",
-        "stream { include /etc/nginx/stream-enabled/*.conf; }",
-    ]
-    if "load_module" not in text:
-        text = additions[0] + "\n" + text
-    for line in additions[1:]:
-        if line not in text:
-            text += "\n" + line + "\n"
-    with open(MAIN_CONF, "w", encoding="utf-8") as fh:
-        fh.write(text)
+def included_texts(main_text: str) -> list[tuple[str, str]]:
+    """Return (path, content) for main conf and all included conf files."""
+    result = [(MAIN_CONF, main_text)]
+    patterns = re.findall(r"^\s*include\s+([^;]+);", main_text, re.M)
+    patterns.append(os.path.join(MODULES_DIR, "*.conf"))
+    seen = {os.path.abspath(MAIN_CONF)}
+    for pattern in patterns:
+        if not os.path.isabs(pattern):
+            pattern = os.path.join(os.path.dirname(MAIN_CONF), pattern)
+        for path in sorted(glob.glob(pattern)):
+            real = os.path.abspath(path)
+            if real in seen or not os.path.isfile(real):
+                continue
+            seen.add(real)
+            with open(real, "r", encoding="utf-8", errors="replace") as fh:
+                result.append((path, fh.read()))
+    return result
+
+
+def stream_module_loads(main_text: str) -> list[tuple[str, str]]:
+    """Find every load_module directive referencing ngx_stream_module.so."""
+    loads = []
+    for path, content in included_texts(main_text):
+        for directive in re.findall(r"^\s*load_module\s+([^;]+);", content, re.M):
+            if MODULE_NAME in directive:
+                loads.append((path, directive.strip()))
+    return loads
+
+
+def stream_module_available() -> bool:
+    return os.path.isfile(MODULE_SO)
+
+
+def ensure_nginx_globals() -> dict:
+    """Idempotently prepare nginx.conf without duplicating module/rlimit/stream."""
+    try:
+        with open(MAIN_CONF, "r", encoding="utf-8") as fh:
+            original = fh.read()
+    except OSError as exc:
+        raise NginxSetupError(f"cannot read {MAIN_CONF}: {exc}") from exc
+
+    loads = stream_module_loads(original)
+    text = original
+    actions = []
+
+    if not loads:
+        if not stream_module_available():
+            raise NginxSetupError(
+                f"Nginx stream module is not loaded and {MODULE_SO} is missing; "
+                "install nginx-full or the nginx stream module package"
+            )
+        text = f"load_module {MODULE_SO};\n" + text
+        actions.append("added single load_module directive")
+    else:
+        actions.append(f"stream module already loaded {len(loads)} time(s) in "
+                       + ", ".join(sorted({p for p, _ in loads})))
+
+    if not re.search(r"^\s*worker_rlimit_nofile\b", text, re.M):
+        text = text.rstrip("\n") + "\nworker_rlimit_nofile 16384;\n"
+        actions.append("added worker_rlimit_nofile")
+    else:
+        actions.append("worker_rlimit_nofile already present")
+
+    if not re.search(r"^\s*stream\s*\{", text, re.M):
+        text = text.rstrip("\n") + f"\nstream {{ include {STREAM_DIR}/*.conf; }}\n"
+        actions.append("added single stream block")
+    else:
+        actions.append("stream block already present")
+
+    if text != original:
+        backup = MAIN_CONF + ".bak.xui-rc3"
+        if not os.path.exists(backup):
+            shutil.copy2(MAIN_CONF, backup)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(MAIN_CONF), prefix=".nginx-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            shutil.copymode(MAIN_CONF, tmp)
+            os.replace(tmp, MAIN_CONF)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        actions.append(f"backup saved to {backup}")
+
+    return {"changed": text != original, "actions": actions, "loads": len(stream_module_loads(text))}
+
+
+def write_install_log(message: str) -> str:
+    try:
+        os.makedirs(os.path.dirname(INSTALL_LOG), exist_ok=True)
+        with open(INSTALL_LOG, "a", encoding="utf-8") as fh:
+            fh.write(message.rstrip("\n") + "\n")
+    except OSError:
+        return ""
+    return INSTALL_LOG
+
+
+def short_diagnostic(stderr: str) -> str:
+    lines = [ln.strip() for ln in (stderr or "").splitlines() if ln.strip()]
+    return " | ".join(lines[:3])[:400] if lines else "no stderr output"
 
 
 def apply() -> None:
@@ -286,34 +383,57 @@ def apply() -> None:
     cert_domain = primary
     listen_extra, http2_on = nginx_http2_directive()
 
-    for path in (STREAM_DIR, SITES_DIR, ENABLED_DIR, SNIPPET_DIR, "/var/www/mediabox"):
-        os.makedirs(path, exist_ok=True)
+    try:
+        for path in (STREAM_DIR, SITES_DIR, ENABLED_DIR, SNIPPET_DIR, "/var/www/mediabox"):
+            os.makedirs(path, exist_ok=True)
 
-    files = {
-        f"{STREAM_DIR}/sni_router.conf": stream_template(primary, secondary),
-        f"{SNIPPET_DIR}/proxy_fragments.conf": proxy_fragments(),
-        f"{SITES_DIR}/00-global.conf": global_maps(),
-        f"{SITES_DIR}/10-redirect.conf": http_redirect(primary, secondary),
-        f"{SITES_DIR}/20-web.conf": vhost_template(primary, secondary, listen_extra, http2_on, True, cert_domain),
-        f"{SITES_DIR}/30-secondary.conf": vhost_template(primary, secondary, listen_extra, http2_on, False, cert_domain),
-    }
-    for path, body in files.items():
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(body)
+        files = {
+            f"{STREAM_DIR}/sni_router.conf": stream_template(primary, secondary),
+            f"{SNIPPET_DIR}/proxy_fragments.conf": proxy_fragments(),
+            f"{SITES_DIR}/00-global.conf": global_maps(),
+            f"{SITES_DIR}/10-redirect.conf": http_redirect(primary, secondary),
+            f"{SITES_DIR}/20-web.conf": vhost_template(primary, secondary, listen_extra, http2_on, True, cert_domain),
+            f"{SITES_DIR}/30-secondary.conf": vhost_template(primary, secondary, listen_extra, http2_on, False, cert_domain),
+        }
+        for path, body in files.items():
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(body)
 
-    ensure_nginx_globals()
-    for link in ("00-global.conf", "10-redirect.conf", "20-web.conf", "30-secondary.conf"):
-        target = f"{SITES_DIR}/{link}"
-        dst = f"{ENABLED_DIR}/{link}"
-        if os.path.lexists(dst):
-            os.remove(dst)
-        os.symlink(target, dst)
-    default_site = f"{ENABLED_DIR}/default"
-    if os.path.lexists(default_site):
-        os.remove(default_site)
+        info = ensure_nginx_globals()
+        for link in ("00-global.conf", "10-redirect.conf", "20-web.conf", "30-secondary.conf"):
+            target = f"{SITES_DIR}/{link}"
+            dst = f"{ENABLED_DIR}/{link}"
+            if os.path.lexists(dst):
+                os.remove(dst)
+            os.symlink(target, dst)
+        default_site = f"{ENABLED_DIR}/default"
+        if os.path.lexists(default_site):
+            os.remove(default_site)
 
-    subprocess.check_call(["nginx", "-t"])
-    subprocess.check_call(["systemctl", "start", "nginx"])
+        if not env("NGINX_SKIP_TEST"):
+            subprocess.check_call(["nginx", "-t"])
+        if not env("NGINX_SKIP_START"):
+            subprocess.check_call(["systemctl", "start", "nginx"])
+        print("nginx: configs applied and validated; " + "; ".join(info["actions"]))
+    except NginxSetupError as exc:
+        log_path = write_install_log(f"nginx setup error: {exc}")
+        print(f"nginx setup failed: {exc}", file=sys.stderr)
+        if log_path:
+            print(f"details: {log_path}", file=sys.stderr)
+        sys.exit(1)
+    except (subprocess.CalledProcessError, OSError) as exc:
+        stderr = ""
+        if isinstance(exc, subprocess.CalledProcessError):
+            stderr = ((exc.stderr or "") + "\n" + (exc.stdout or "")).strip()
+        else:
+            stderr = str(exc)
+        cmd = " ".join(exc.cmd) if isinstance(exc, subprocess.CalledProcessError) else "nginx"
+        detail = f"{cmd} failed (exit {getattr(exc, 'returncode', 1)}):\n{stderr}\n"
+        log_path = write_install_log(detail)
+        print(f"nginx setup failed: {short_diagnostic(stderr)}", file=sys.stderr)
+        if log_path:
+            print(f"full error saved to: {log_path}", file=sys.stderr)
+        sys.exit(1)
 
 
 def dry_run() -> None:

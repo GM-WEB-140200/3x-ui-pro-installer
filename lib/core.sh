@@ -144,7 +144,7 @@ preflight_guard() {
     case "$mode" in
         normal)
             if [[ -n "$artifacts" ]]; then
-                die "Existing installation or partial artifacts detected:"$'\n'"${artifacts}"$'\n'"Use --resume-partial only for an interrupted RC1 install with no DB."
+                die "Existing installation or partial artifacts detected:"$'\n'"${artifacts}"$'\n'"Use --resume-partial or --resume-config to continue an interrupted install."
             fi
             return 0 ;;
         resume)
@@ -152,6 +152,16 @@ preflight_guard() {
             [[ -e "$STATE_DB" ]] && die "Panel database exists (${STATE_DB}); refusing recovery"
             verify_partial_state || die "State does not match an interrupted RC1 installation; refusing recovery"
             log "Verified interrupted-install artifacts: ${artifacts:-none}"
+            return 0 ;;
+        resume-config)
+            # Recovery after a failure at Nginx configuration (RC2 state).
+            # Expects: core installed, panel settings applied, cert issued,
+            # DB exists with zero inbound/client rows, nginx configs present.
+            [[ -e "$STATE_DB" ]] || die "Panel database missing (${STATE_DB}); nothing to resume"
+            [[ -f /root/.xui_install_state.json ]] || die "Checkpoint missing; --resume-config requires a saved installation state"
+            python3 "${INSTALL_ROOT}/lib/checkpoint.py" verify >/dev/null 2>&1 || \
+                die "Checkpoint verification failed; refusing resume-config"
+            log "Verified resume-config preconditions: DB exists, checkpoint valid"
             return 0 ;;
         force)
             return 0 ;;

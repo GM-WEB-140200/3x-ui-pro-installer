@@ -15,8 +15,8 @@ import sys
 import time
 import uuid
 
-DB_PATH = "/etc/x-ui/x-ui.db"
-XRAY_BIN = "/usr/local/x-ui/bin/xray-linux-amd64"
+DB_PATH = os.environ.get("XUI_DB_PATH", "/etc/x-ui/x-ui.db")
+XRAY_BIN = os.environ.get("XUI_XRAY_BIN", "/usr/local/x-ui/bin/xray-linux-amd64")
 
 
 def env(name: str, default: str = "") -> str:
@@ -382,7 +382,7 @@ def build_sql(specs, universal, awg_client):
     for spec in specs:
         listen = "'" + spec["listen"].replace("'", "''") + "'"
         lines.append(
-            "INSERT INTO inbounds(user_id,up,down,total,remark,enable,expiry_time,listen,port,protocol,"
+            "INSERT OR IGNORE INTO inbounds(user_id,up,down,total,remark,enable,expiry_time,listen,port,protocol,"
             "settings,stream_settings,tag,sniffing) VALUES "
             f"(1,0,0,0,{sql_literal(spec['remark'])},1,0,{listen},{spec['port']},"
             f"{sql_literal(spec['protocol'])},{sql_literal(spec['settings'])},"
@@ -396,7 +396,7 @@ def build_sql(specs, universal, awg_client):
         gid = "'" + token(16) + "'," if has_group else ""
         h = spec["host"]
         lines.append(
-            f"INSERT INTO hosts(inbound_id,{gid_col}sort_order,remark,address,port,security,fingerprint,alpn) "
+            f"INSERT OR IGNORE INTO hosts(inbound_id,{gid_col}sort_order,remark,address,port,security,fingerprint,alpn) "
             "VALUES ((SELECT id FROM inbounds WHERE tag=" + sql_literal(spec["tag"]) + "),"
             f"{gid}0,{sql_literal(h['remark'])},{sql_literal(h['address'])},{h['port']},"
             f"{sql_literal(h['security'])},{sql_literal(h['fingerprint'])},{sql_literal(h['alpn'])});"
@@ -412,7 +412,7 @@ def build_sql(specs, universal, awg_client):
                 client.get("wg_private_key", ""), client.get("wg_public_key", ""),
                 client.get("wg_allowed_ips", ""), 0, 0, 0, 1, 0, "", 0, now, now]
         lines.append(
-            "INSERT INTO clients(" + ",".join(cols) + ") VALUES (" +
+            "INSERT OR IGNORE INTO clients(" + ",".join(cols) + ") VALUES (" +
             ",".join(sql_literal(v) if isinstance(v, str) else str(v) for v in vals) + ");"
         )
 
@@ -431,26 +431,90 @@ def build_sql(specs, universal, awg_client):
     return "\n".join(lines) + "\n"
 
 
+def _db_counts(con):
+    counts = {}
+    for table in ("inbounds", "clients", "hosts", "client_inbounds"):
+        try:
+            counts[table] = con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        except sqlite3.OperationalError:
+            counts[table] = None
+    return counts
+
+
+def _expected_inbound_remarks(specs):
+    return {s["remark"] for s in specs}
+
+
+def _existing_inbound_remarks(con):
+    try:
+        rows = con.execute("SELECT remark FROM inbounds").fetchall()
+        return {r[0] for r in rows}
+    except sqlite3.OperationalError:
+        return set()
+
+
+def _existing_client_emails(con):
+    try:
+        rows = con.execute("SELECT email FROM clients").fetchall()
+        return {r[0] for r in rows}
+    except sqlite3.OperationalError:
+        return set()
+
+
 def apply_sql(specs, universal, awg_client):
     script = build_sql(specs, universal, awg_client)
     flow_stmts = []
-    if os.path.exists(DB_PATH):
-        con = sqlite3.connect(DB_PATH)
-        has_flow = "flow_override" in [r[1] for r in con.execute("PRAGMA table_info(client_inbounds)")]
-        con.close()
-        if has_flow:
+
+    con = sqlite3.connect(DB_PATH)
+    try:
+        con.execute("BEGIN")
+        counts = _db_counts(con)
+        inbounds_n = counts["inbounds"] or 0
+        clients_n = counts["clients"] or 0
+        hosts_n = counts["hosts"] or 0
+        links_n = counts["client_inbounds"] or 0
+
+        expected_inbounds = len(specs)
+        expected_clients = 2
+        expected_hosts = len(specs)
+        expected_links = len(specs)  # one client_inbound per inbound
+
+        empty = (inbounds_n == 0 and clients_n == 0 and hosts_n == 0 and links_n == 0)
+        full = (inbounds_n == expected_inbounds and clients_n == expected_clients
+                and hosts_n == expected_hosts and links_n == expected_links)
+
+        if not empty and not full:
+            con.execute("ROLLBACK")
+            raise RuntimeError(
+                f"Database is partially populated: inbounds={inbounds_n}/{expected_inbounds}, "
+                f"clients={clients_n}/{expected_clients}, hosts={hosts_n}/{expected_hosts}, "
+                f"client_inbounds={links_n}/{expected_links}. "
+                "Refusing to import over a partially filled or contradictory database."
+            )
+
+        if full:
+            # Idempotent: database already complete, skip import.
+            print(f"panel_db: database already complete ({inbounds_n} inbounds, {clients_n} clients), skipping import")
+            return
+
+        # Empty database: full idempotent import.
+        # Note: executescript() implicitly commits any pending transaction,
+        # so we do not wrap it in explicit BEGIN/COMMIT.
+        if has_flow_col := "flow_override" in [r[1] for r in con.execute("PRAGMA table_info(client_inbounds)")]:
             for remark in ("VLESS REALITY TCP", "VLESS TLS TCP"):
                 flow_stmts.append(
                     "UPDATE client_inbounds SET flow_override='xtls-rprx-vision' "
                     "WHERE client_id=(SELECT id FROM clients WHERE email=" + sql_literal(universal["email"]) + ") "
                     "AND inbound_id=(SELECT id FROM inbounds WHERE remark=" + sql_literal(remark) + ");"
                 )
-    script = script.replace("--FLOW_OVERRIDE--", "\n".join(flow_stmts))
-    tmp = "/tmp/xui_cleanroom_import.sql"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(script)
-    subprocess.check_call(["sqlite3", DB_PATH], stdin=open(tmp, "r", encoding="utf-8"))
-    os.remove(tmp)
+        script = script.replace("--FLOW_OVERRIDE--", "\n".join(flow_stmts))
+
+        con.executescript(script)
+        print(f"panel_db: imported {len(specs)} inbounds and 2 clients")
+    except Exception:
+        raise
+    finally:
+        con.close()
 
 
 def main():

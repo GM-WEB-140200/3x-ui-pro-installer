@@ -22,7 +22,16 @@ bash tests/test_preflight.sh
 echo "=== [4] SQL generation (mock schema) ==="
 python3 tests/test_sql.py
 
-echo "=== [5] Dry-run config generation ==="
+echo "=== [4b] SQL idempotency ==="
+python3 tests/test_sql_idempotent.py
+
+echo "=== [5] Nginx stream module deduplication ==="
+python3 tests/test_nginx_stream.py
+
+echo "=== [6] Checkpoint save/read/permissions ==="
+python3 tests/test_checkpoint.py
+
+echo "=== [7] Dry-run config generation ==="
 export PRIMARY_DOMAIN="panel.example.com"
 export SECONDARY_DOMAIN="cover.example.com"
 export REALITY_TARGET_HOST="www.heise.de"
@@ -42,22 +51,23 @@ export PORT_HTTP=20018 PORT_MIXED=20019 PORT_TUNNEL=20020 PORT_MASQUE=20021 PORT
 bash install.sh --dry-run \
     --primary-domain "$PRIMARY_DOMAIN" --secondary-domain "$SECONDARY_DOMAIN"
 
-echo "=== [6] Provenance ==="
+echo "=== [8] Provenance ==="
 if [[ -n "${LEGACY_INSTALLER:-}" && -f "${LEGACY_INSTALLER}" ]]; then
     python3 tests/provenance.py
 else
     echo "  skipped (set LEGACY_INSTALLER to the archived file to run)"
 fi
 
-echo "=== [7] Secret scan ==="
+echo "=== [9] Secret scan ==="
 if grep -rniE '64\.188\.67\.211|89\.125\.28\.113|mediaboxv1|cloudfileboxv1|cloudfilebox\.duckdns|cloudfilemediabox\.duckdns|vm299056|NcxeiRvUWG|wVVfOwYubh|MBkqTArzkM|Ldab4Pduv8|tpjZEEi6em|@xgR' \
     install.sh lib/*.sh lib/*.py tests/provenance.py tests/test_dns_check.py \
-    tests/test_preflight.sh tests/test_sql.py tests/ss_behavior.sh \
+    tests/test_preflight.sh tests/test_sql.py tests/test_sql_idempotent.py \
+    tests/test_nginx_stream.py tests/test_checkpoint.py tests/ss_behavior.sh \
     README.md CHANGELOG.md SHA256SUMS .gitignore THIRD_PARTY_NOTICES.md LICENSE; then
     echo "  SECRET FOUND" >&2; exit 1
 fi
 echo "  no production IPs, domains, credentials or tokens found"
 
-echo "=== [8] SHA256SUMS ==="
+echo "=== [10] SHA256SUMS ==="
 sha256sum -c SHA256SUMS
 echo "ALL OFFLINE TESTS PASSED"

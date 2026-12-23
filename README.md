@@ -42,6 +42,31 @@ sudo bash install.sh \
 
 `--resume-partial` is **not** `--force-reinstall y`. It verifies that `/etc/x-ui/x-ui.db` and the panel state directory do not exist, `x-ui` is not active, no certificates/generated configs/sites/credentials exist, and that only allowed core-extraction artifacts are present. If the panel database, an active panel, certificates or any unknown artifact are found, recovery aborts without deleting anything. Core reinstallation is idempotent and logged. Do not use `--force-reinstall y` as a recovery shortcut — it bypasses the guard and is intended only for deliberate destructive reinstalls.
 
+### Continue after an RC2 failure at Nginx configuration
+
+If RC2 stopped at `nginx -t` (stream module double-load error) after the panel core, certificate, and settings were already applied, use the config recovery mode:
+
+```bash
+sudo bash install.sh \
+  --primary-domain panel.example.com \
+  --secondary-domain cover.example.com \
+  --resume-config
+```
+
+`--resume-config` requires a valid checkpoint (`/root/.xui_install_state.json`, mode `0600`) saved by RC2. It verifies:
+- Ubuntu 24.04 and root;
+- A/AAAA DNS for both domains;
+- 3X-UI v3.13.0 and Xray 26.12.22;
+- existing SAN certificate covering both domains;
+- `x-ui` and `nginx` are not active;
+- SQLite schema exists with zero inbound/client/host rows;
+- existing Nginx configs match installer templates;
+- no unknown configuration files or user data.
+
+It then reuses the existing certificate, re-applies panel settings from the checkpoint, applies the fixed Nginx configuration, imports 22 inbounds and clients into SQLite, and completes MediaBox, diagnostics, firewall, and panel restart. It does **not** reissue the certificate and does **not** delete any existing data.
+
+`--resume-config` is **not** `--force-reinstall y`.
+
 | Option | Default | Description |
 |---|---|---|
 | `--primary-domain` | required | Panel, MediaBox and subscription domain |
@@ -50,6 +75,7 @@ sudo bash install.sh \
 | `--testfile-gb N` | `1` | Diagnostics download file size in GiB (`0` skips it) |
 | `--version TAG` | `v3.13.0` | 3X-UI release tag (only the validated version is accepted) |
 | `--force-reinstall y` | `n` | Override the clean-install guard (destructive) |
+| `--resume-config` | off | Continue after RC2 failure at Nginx configuration (requires checkpoint) |
 | `--dry-run` | off | Generate and validate all configs without touching the system |
 
 On completion the panel URL, username, password and subscription URLs are printed and saved to `/root/.xui_install_info` (mode `600`). Never publish that file.
@@ -79,6 +105,27 @@ The installer does **not** follow `latest`. It pins 3X-UI `v3.13.0` and checks t
 | `lib/diagnostics.sh` | diagnostics systemd unit and download test files |
 | `lib/firewall.sh` | UFW rules from the allocator's TCP/UDP lists |
 | `lib/system.sh` | sysctl/BBR, cron, restart, access summary |
+| `lib/checkpoint.py` | root-only checkpoint (0600) for safe stage-by-stage resumption |
+| `lib/dns_check.py` | DNS A/AAAA validation: genuine IPv6, IPv4-mapped ignored |
+
+## Installation stages (with checkpoint)
+
+1. Root/OS preflight — Ubuntu 24.04, real CPU model, root
+2. Domain/DNS validation — A records match server IPv4, no conflicting AAAA
+3. State guard — clean install, `--resume-partial`, or `--resume-config`
+4. Packages — idempotent apt dependency installation
+5. Core — 3X-UI v3.13.0 + Xray 26.12.22 (version-checked)
+6. Certificate — SAN Let's Encrypt (skipped in `--resume-config`; existing reused)
+7. Panel settings — username, password, base path, certificate files
+8. Nginx — SNI stream router + HTTP vhosts (stream module deduped)
+9. SQLite — 22 inbounds, 2 clients, host entries (idempotent)
+10. MediaBox — original cover site
+11. Diagnostics — MTR + download test API
+12. Firewall/sysctl — UFW rules, BBR, sysctl tuning
+13. Panel restart — x-ui and nginx started
+14. Access summary — `/root/.xui_install_info` (mode 0600)
+
+A checkpoint (`/root/.xui_install_state.json`, mode `0600`) is saved after each completed stage. On failure, the installer exits with a diagnostic message and preserves the checkpoint for safe resumption.
 
 ## 22 inbound protocols
 
